@@ -330,12 +330,7 @@ func (c *Client) finishMainAuthInvalidation(loss *authLossState) {
 		)
 	}
 
-	c.peerCacheMu.Lock()
-	c.peerCache = make(map[int64]tg.InputPeerClass)
-	c.usernameCache = make(map[string]int64)
-	c.peerCacheOrder = nil
-	c.usernameCacheOrder = nil
-	c.peerCacheMu.Unlock()
+	c.peersManager().Reset()
 	c.apiInit.Store(false)
 	c.sessionStringInvalidated.Store(true)
 	c.mainAuthKeyOrigin.Store(authKeyOriginUnknown)
@@ -1071,9 +1066,11 @@ func (rm *reconnectManager) loop(ctx context.Context, immediate bool, done chan 
 		if refreshOK {
 			// DC option refresh is best-effort. A terminal auth error latches
 			// authLoss and fails ownership; transient refresh failures must not
-			// suppress reconnect hooks or update-gap recovery.
+			// suppress update-gap recovery. The resubscribe re-establishes the
+			// update subscription on the new session (identification + state +
+			// reconnect hooks) and fires the hooks itself.
 			if rm.client.authLossError() == nil && rm.client.ownsMainSession(postSession) {
-				rm.client.fireReconnect()
+				rm.client.resubscribeUpdates("reconnect")
 			}
 		}
 	}()
@@ -1144,21 +1141,21 @@ func (rm *reconnectManager) loop(ctx context.Context, immediate bool, done chan 
 		default:
 		}
 
-	if !rm.client.state.CanReconnect() {
-		return
-	}
-
-	// Flood-control the dial to avoid triggering server-side transport 429
-	// errors. The sliding-window limiter throttles bursts that the exponential
-	// backoff alone cannot prevent (e.g. multiple sessions reconnecting
-	// simultaneously after a network flap).
-	if fg := rm.client.floodGate; fg != nil {
-		if err := fg.wait(ctx); err != nil {
+		if !rm.client.state.CanReconnect() {
 			return
 		}
-	}
 
-	err := rm.client.reconnectOnce()
+		// Flood-control the dial to avoid triggering server-side transport 429
+		// errors. The sliding-window limiter throttles bursts that the exponential
+		// backoff alone cannot prevent (e.g. multiple sessions reconnecting
+		// simultaneously after a network flap).
+		if fg := rm.client.floodGate; fg != nil {
+			if err := fg.wait(ctx); err != nil {
+				return
+			}
+		}
+
+		err := rm.client.reconnectOnce()
 		if err == nil {
 			if ctx.Err() != nil {
 				return
