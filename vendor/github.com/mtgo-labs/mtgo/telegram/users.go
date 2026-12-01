@@ -32,7 +32,7 @@ func (c *Client) GetUsers(ctx context.Context, userIDs []int64) ([]*types.User, 
 	c.Log.Debugf("GetUsers count=%d", len(userIDs))
 	inputs := make([]tg.InputUserClass, len(userIDs))
 	for i, id := range userIDs {
-		u, err := resolveUserID(c, id)
+		u, err := resolveUserID(ctx, c, id)
 		if err != nil {
 			return nil, fmt.Errorf("resolve user %v: %w", id, err)
 		}
@@ -62,7 +62,11 @@ func (c *Client) GetUsers(ctx context.Context, userIDs []int64) ([]*types.User, 
 }
 
 // GetMe retrieves the currently authenticated user's full information.
-// The result is also cached on the client via SetMe.
+// The result is cached on the client via SetMe; subsequent calls return the
+// cached user without a server round-trip. A user restored from a storage row
+// that lacks profile fields (e.g. a session string minted by an external tool)
+// is cached as partial: the first GetMe call re-fetches the full profile from
+// the server and persists the healed fields back to storage.
 //
 // Parameters:
 //   - ctx: context for cancellation and deadlines
@@ -78,8 +82,9 @@ func (c *Client) GetMe(ctx context.Context) (*types.User, error) {
 	c.Log.Debug("GetMe")
 	c.mu.RLock()
 	me := c.me
+	partial := c.mePartial
 	c.mu.RUnlock()
-	if me != nil {
+	if me != nil && !partial {
 		return me, nil
 	}
 
@@ -87,12 +92,12 @@ func (c *Client) GetMe(ctx context.Context) (*types.User, error) {
 		ID: &tg.InputUserSelf{},
 	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("get full user: %w", err)
 	}
 
 	uf, ok := result.(*tg.UsersUserFull)
 	if !ok {
-		return nil, fmt.Errorf("GetMe: unexpected type %T", result)
+		return nil, fmt.Errorf("get me: unexpected type %T", result)
 	}
 	if len(uf.Users) > 0 {
 		user := types.ParseUser(uf.Users[0])
@@ -138,7 +143,7 @@ func (c *Client) GetMe(ctx context.Context) (*types.User, error) {
 //	}
 func (c *Client) GetCommonChats(ctx context.Context, userID int64, limit int) ([]*types.Chat, error) {
 	c.Log.Debugf("GetCommonChats user_id=%d", userID)
-	user, err := resolveUserID(c, userID)
+	user, err := resolveUserID(ctx, c, userID)
 	if err != nil {
 		return nil, fmt.Errorf("resolve user: %w", err)
 	}
@@ -152,7 +157,7 @@ func (c *Client) GetCommonChats(ctx context.Context, userID int64, limit int) ([
 		Limit:  int32(limit),
 	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("get common chats: %w", err)
 	}
 	chats := make([]*types.Chat, 0)
 	switch v := result.(type) {
@@ -204,7 +209,7 @@ func (c *Client) UpdateProfile(ctx context.Context, firstName, lastName, bio str
 		About:     b,
 	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("update profile: %w", err)
 	}
 	return types.ParseUser(result), nil
 }

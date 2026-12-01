@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,8 +59,16 @@ const (
 	numFutureSalts       = 4
 	initialSaltFetchWait = 15 * time.Second
 	saltFetchInterval    = time.Hour
-	ackFlushInterval     = 30 * time.Second
-	slowWriteThreshold   = 3 * time.Second
+	// ackFlushInterval and ackFlushThreshold control msgs_ack batching.
+	// Telegram's servers flow-control connections whose received content
+	// goes unacknowledged — a 30s flush interval capped bulk downloads at
+	// roughly half of the achievable per-connection rate (the server stalls
+	// sending once too many responses are unacked). pyrogram flushes at 10
+	// pending acks with no timer; TDLib acks per read loop. Batch small and
+	// flush often: the msgs_ack envelope is a few dozen bytes.
+	ackFlushInterval   = 250 * time.Millisecond
+	ackFlushThreshold  = 16
+	slowWriteThreshold = 3 * time.Second
 )
 
 // hasDecodedResults returns true if any goroutine is waiting for a decoded TL
@@ -233,6 +242,10 @@ type Session struct {
 	consecWriteFailures   atomic.Int32
 	writeBreakerThreshold atomic.Int32
 	writeBreakerOpen      atomic.Bool
+	// noWorkersStreak counts consecutive "No workers running" RPC errors;
+	// the session recycles itself when it reaches noWorkersRecycleThreshold.
+	noWorkersStreak   atomic.Int32
+	noWorkersRecycled atomic.Bool
 	// connectedAt is set when the session reaches StateActive and cleared on
 	// reset. It enables diagnostic error messages that report how long the
 	// connection was alive before it died.
@@ -466,6 +479,46 @@ func (s *Session) trackWriteResult(err error) {
 	}
 }
 
+// noWorkersRecycleThreshold is the number of consecutive "No workers running"
+// RPC errors after which the session declares the server-side connection
+// poisoned and recycles itself. A single occurrence may be transient, so the
+// first error is retried in place like any other server error; from the
+// second consecutive one on, every RPC on the connection keeps failing until
+// it is re-established, so lingering only delays recovery.
+const noWorkersRecycleThreshold = 2
+
+// isNoWorkersRunningError matches the server's "No workers running" RPC error
+// (code -500): the server-side connection has lost its worker pool, so no RPC
+// on it will execute until the connection is re-established.
+func isNoWorkersRunningError(e *tgerr.Error) bool {
+	if e == nil || (e.Code != -500 && e.Code != 500) {
+		return false
+	}
+	return strings.EqualFold(strings.ReplaceAll(e.Message, "_", " "), "no workers running")
+}
+
+// noteNoWorkersError records one consecutive "No workers running" error and
+// reports whether this call should recycle the session (true exactly once).
+func (s *Session) noteNoWorkersError() bool {
+	if int(s.noWorkersStreak.Add(1)) < noWorkersRecycleThreshold {
+		return false
+	}
+	return s.noWorkersRecycled.CompareAndSwap(false, true)
+}
+
+// recycleNoWorkersConnection fail-fasts the session errgroup — the same
+// mechanism as the write circuit breaker — so the client reconnects instead of
+// hammering a connection the server cannot serve.
+func (s *Session) recycleNoWorkersConnection(streak int) {
+	s.recordShutdownCause(fmt.Errorf("server reports no workers running (%d consecutive RPC errors); recycling connection", streak), "noWorkers")
+	if s.log != nil {
+		s.log.Errorf("session: no workers running on %s: recycling connection after %d consecutive errors", s.dc, streak)
+	}
+	if s.group != nil {
+		s.group.Cancel()
+	}
+}
+
 func computeAuthKeyID(authKey []byte) []byte {
 	h := sha1.Sum(authKey)
 	id := make([]byte, 8)
@@ -507,19 +560,17 @@ func NewSession(dc DataCenter, st storage.Storage, deviceModel, appVersion, syst
 	binary.LittleEndian.PutUint64(encodedSidBytes[:], uint64(sid))
 
 	s := &Session{
-		dc:          dc,
-		storage:     st,
-		deviceModel: deviceModel,
-		appVersion:  appVersion,
-		systemLang:  systemLang,
-		langCode:    langCode,
-		authKey:     authKey,
-		sessionID:   sid,
-		sidBytes:    encodedSidBytes,
-		msgFactory:  NewMsgFactory(time.Now()),
-		msgIDValidator: newMsgIDValidator(func() int64 {
-			return time.Now().Unix()
-		}),
+		dc:               dc,
+		storage:          st,
+		deviceModel:      deviceModel,
+		appVersion:       appVersion,
+		systemLang:       systemLang,
+		langCode:         langCode,
+		authKey:          authKey,
+		sessionID:        sid,
+		sidBytes:         encodedSidBytes,
+		msgFactory:       NewMsgFactory(time.Now()),
+		msgIDValidator:   newMsgIDValidator(nil),
 		pending:          NewPendingManager(),
 		containerTracker: NewContainerTracker(),
 		pingInterval:     60 * time.Second,
@@ -541,6 +592,16 @@ func NewSession(dc DataCenter, st storage.Storage, deviceModel, appVersion, syst
 		offset := time.Duration(s.msgFactory.ServerTimeOffset()) * time.Second
 		return time.Now().Add(offset)
 	})
+
+	// Inbound msg_ids are stamped in SERVER time; the validator must compare
+	// them against the server-time-corrected clock, not the raw local clock.
+	// A local clock more than ~30s behind (or ~5min ahead of) Telegram time
+	// made every inbound frame fail validation and get silently dropped —
+	// the client went deaf with healthy connections and no diagnostics
+	// (field report: update dispatch wedge after callback answers).
+	s.msgIDValidator.serverTS = func() int64 {
+		return time.Now().Unix() + s.msgFactory.ServerTimeOffset()
+	}
 
 	if len(authKey) > 0 {
 		s.authKeyID = computeAuthKeyID(authKey)
@@ -1268,6 +1329,25 @@ func (s *Session) Invoke(ctx context.Context, query tg.TLObject, retries int, ti
 			if tgerr.Is(parsed, tgerr.ErrAuthKeyDuplicated) {
 				return nil, parsed
 			}
+			if isNoWorkersRunningError(parsed) {
+				if s.noteNoWorkersError() {
+					s.recycleNoWorkersConnection(int(s.noWorkersStreak.Load()))
+					return nil, fmt.Errorf("%w: %v", ErrSessionClosed, parsed)
+				}
+				lastErr = parsed
+				if backoff == 0 {
+					backoff = 100 * time.Millisecond
+				} else {
+					backoff = backoff * 2
+					if backoff > 2*time.Second {
+						backoff = 2 * time.Second
+					}
+				}
+				continue
+			}
+			// Any other served response means the connection's workers are
+			// alive again.
+			s.noWorkersStreak.Store(0)
 			if rpcErr.ErrorCode == 420 {
 				return obj, nil
 			}
@@ -1358,6 +1438,7 @@ func (s *Session) Invoke(ctx context.Context, query tg.TLObject, retries int, ti
 		if hasChain {
 			s.SetChain(msgID, chainID)
 		}
+		s.noWorkersStreak.Store(0)
 		return obj, nil
 	}
 	if lastErr == nil {
@@ -1816,6 +1897,10 @@ func (s *Session) readLoop(ctx context.Context) (retErr error) {
 	var handlers sync.WaitGroup
 	defer handlers.Wait()
 
+	// Drop-diagnostics for the msg_id validator (rate-limited logging).
+	var droppedFrames int
+	lastDropLog := time.Now()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -1876,11 +1961,28 @@ func (s *Session) readLoop(ctx context.Context) (retErr error) {
 			if _, ok := err.(*tgerr.SecurityCheckMismatch); ok {
 				return err
 			}
+			// Undecryptable or malformed frame: drop it, but log loudly —
+			// silent drops here surface later as hung RPCs and reconnect
+			// churn (e.g. the 1 MiB message-body cap incident).
+			if s.log != nil {
+				s.log.Warnf("session: dropped incoming frame (%d bytes): %v", len(data), err)
+			}
 			continue
 		}
 
-		if !s.msgIDValidator.Check(raw.MsgID) {
+		// Rate-limited logging for validation drops: a wedged validator
+		// (clock reference drift) rejects EVERY frame silently — observable
+		// only as "updates stopped" with healthy connections.
+		if ok, reason := s.msgIDValidator.CheckWithReason(raw.MsgID); !ok {
 			crypto.ReleaseAESBuf(decrypted)
+			droppedFrames++
+			if time.Since(lastDropLog) >= 10*time.Second {
+				if s.log != nil {
+					s.log.Warnf("session: dropped %d inbound frames to msg_id validation; last rejection: %s", droppedFrames, reason)
+				}
+				droppedFrames = 0
+				lastDropLog = time.Now()
+			}
 			continue
 		}
 
@@ -2136,7 +2238,7 @@ func (s *Session) ackLoop(ctx context.Context) error {
 			}
 			seen[msgID] = struct{}{}
 			buf = append(buf, msgID)
-			if len(buf) >= 8192 {
+			if len(buf) >= ackFlushThreshold {
 				if err := flush(); err != nil {
 					return err
 				}
